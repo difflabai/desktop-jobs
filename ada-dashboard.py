@@ -209,10 +209,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .dot.stopped { background: var(--yellow); }
   .dot.disabled { background: var(--text-dim); opacity: 0.4; }
   .dot.crash-loop { background: var(--red); animation: pulse 1s infinite; }
-  .svc-name { color: var(--text-bright); font-weight: 500; }
+  .svc-name { color: var(--text-bright); font-weight: 500; overflow-wrap: anywhere; }
   .svc-pid { color: var(--text-dim); font-family: monospace; font-size: 12px; }
   .svc-uptime { color: var(--text-dim); font-size: 12px; }
   .svc-restarts { font-size: 12px; text-align: right; }
+  @media (max-width: 480px) {
+    header, .container { padding: 12px; }
+    .svc-row { grid-template-columns: 12px 1fr auto auto; row-gap: 2px; }
+    .svc-name { grid-column: 2 / 4; }
+    .svc-pid { grid-area: 2 / 2; }
+    .svc-uptime { grid-area: 2 / 3; }
+    .svc-restarts { grid-area: 1 / 4; }
+  }
 
   /* Tasks */
   .task-filters {
@@ -233,6 +241,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     display: flex; align-items: flex-start; gap: 10px; font-size: 13px;
   }
   .task-row:last-child { border-bottom: none; }
+  .task-row > div { overflow-wrap: anywhere; }
   .task-id { color: var(--text-dim); font-family: monospace; min-width: 36px; font-size: 12px; }
   .task-title { color: var(--text-bright); flex: 1; }
   .task-channel { color: var(--purple); font-size: 11px; }
@@ -254,7 +263,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   }
   .log-selector select {
     background: var(--bg); color: var(--text); border: 1px solid var(--border);
-    border-radius: 4px; padding: 4px 8px; font-size: 13px;
+    border-radius: 4px; padding: 4px 8px; font-size: 13px; max-width: 100%;
   }
   .log-selector label { color: var(--text-dim); font-size: 12px; }
   .log-output {
