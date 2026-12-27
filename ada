@@ -694,7 +694,7 @@ usage() {
     ${GREEN}ada enable${RST} <name>             Enable a service
     ${GREEN}ada disable${RST} <name>            Disable a service
     ${GREEN}ada watch${RST}                     Start supervisor loop (foreground)
-    ${GREEN}ada dashboard${RST} [-p PORT]       Launch web dashboard (default: 7070)
+    ${GREEN}ada dashboard${RST} [-p PORT]       Open local dashboard (127.0.0.1:7070)
 
   ${BOLD}EXAMPLES${RST}
     ada start all                Start all enabled services
@@ -805,11 +805,16 @@ case "${cmd}" in
         port=7070
         while [[ $# -gt 0 ]]; do
             case "$1" in
-                -p|--port) port="$2"; shift 2 ;;
+                -p|--port)
+                    [[ $# -ge 2 ]] || die "$1 requires a port number (1-65535)"
+                    [[ "$2" =~ ^[0-9]{1,5}$ ]] || die "invalid port: expected a number from 1 to 65535"
+                    port=$((10#$2))
+                    (( port >= 1 && port <= 65535 )) || die "invalid port: expected a number from 1 to 65535"
+                    shift 2
+                    ;;
                 *) die "unknown option: $1 (try: ada dashboard -p 8080)" ;;
             esac
         done
-        info "starting dashboard on ${BOLD}http://0.0.0.0:${port}${RST}"
         exec python3 "${SCRIPT_DIR}/ada-dashboard.py" "${port}"
         ;;
 

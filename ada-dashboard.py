@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """ada dashboard — lightweight web UI for ATS tasks + ada service status + log tails."""
 
+import argparse
 import glob
 import http.server
 import json
 import os
-import subprocess
-import sys
+import stat
+import time
 import urllib.parse
 import urllib.request
 
@@ -15,7 +16,8 @@ ADA_HOME = os.path.expanduser("~/.ada")
 SERVICES_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "services.json")
 LOG_DIRS = [os.path.join(ADA_HOME, "logs"), "/tmp"]
 LOG_TAIL_LINES = 80
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 7070
+LOG_TAIL_BYTES = 256 * 1024
+HOST = "127.0.0.1"
 
 
 def get_services():
@@ -33,28 +35,28 @@ def get_services():
         state_file = os.path.join(ADA_HOME, "state", f"{name}.json")
         log_file = os.path.join(ADA_HOME, "logs", f"{name}.log")
 
-        pid = None
-        running = False
-        if os.path.isfile(pid_file):
-            try:
-                pid = int(open(pid_file).read().strip())
-                os.kill(pid, 0)
-                running = True
-            except (ValueError, ProcessLookupError, PermissionError):
-                pid = None
+        try:
+            with open(pid_file) as f:
+                pid = int(f.read())
+            if pid <= 0:
+                raise ValueError
+            os.kill(pid, 0)
+        except (OSError, ValueError, OverflowError):
+            pid = None
+        running = pid is not None
 
-        state = {}
-        if os.path.isfile(state_file):
-            try:
-                state = json.load(open(state_file))
-            except Exception:
-                pass
+        try:
+            with open(state_file) as f:
+                state = json.load(f)
+        except (OSError, ValueError):
+            state = {}
+        if not isinstance(state, dict):
+            state = {}
 
         uptime = None
         started_at = state.get("started_at")
-        if running and started_at:
-            import time
-            uptime = int(time.time()) - int(started_at)
+        if running and isinstance(started_at, int):
+            uptime = int(time.time()) - started_at
 
         status = "running" if running else ("disabled" if not svc.get("enabled", True) else "stopped")
         if state.get("crash_loop"):
@@ -67,7 +69,7 @@ def get_services():
             "status": status,
             "uptime": uptime,
             "restart_count": state.get("restart_count", 0),
-            "has_log": os.path.isfile(log_file),
+            "has_log": log_metadata(log_file) is not None,
         })
     return result
 
@@ -86,36 +88,62 @@ def get_ats_tasks(limit=50, status=None):
         return {"error": str(e), "tasks": []}
 
 
+def is_log_path(path):
+    """Accept only direct, visible .log entries in the directories we list."""
+    directory, name = os.path.split(path)
+    return (directory in LOG_DIRS and name.endswith(".log")
+            and not name.startswith(".") and "\x00" not in name)
+
+
+def is_owned_log(metadata):
+    """Exclude links, special files and other users' files in shared directories."""
+    return (stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid()
+            and metadata.st_nlink == 1)
+
+
+def log_metadata(path):
+    if not is_log_path(path):
+        return None
+    try:
+        metadata = os.lstat(path)
+    except OSError:
+        return None
+    return metadata if is_owned_log(metadata) else None
+
+
 def get_log_files():
-    """List available log files from /tmp and ~/.ada/logs."""
+    """List this user's regular log files from /tmp and ~/.ada/logs."""
     logs = []
     for d in LOG_DIRS:
-        for path in sorted(glob.glob(os.path.join(d, "*.log"))):
-            try:
-                stat = os.stat(path)
+        for path in glob.iglob(os.path.join(glob.escape(d), "*.log")):
+            metadata = log_metadata(path)
+            if metadata:
                 logs.append({
                     "path": path,
                     "name": os.path.basename(path),
                     "dir": d,
-                    "size": stat.st_size,
-                    "mtime": stat.st_mtime,
+                    "size": metadata.st_size,
+                    "mtime": metadata.st_mtime,
                 })
-            except OSError:
-                pass
     logs.sort(key=lambda x: x["mtime"], reverse=True)
     return logs
 
 
-def tail_file(path, lines=LOG_TAIL_LINES):
-    """Return last N lines of a file."""
+def tail_file(path):
+    """Check and read the same descriptor, even if a listed file gets replaced."""
+    if not is_log_path(path):
+        raise PermissionError
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
-        result = subprocess.run(
-            ["tail", "-n", str(lines), path],
-            capture_output=True, text=True, timeout=3
-        )
-        return result.stdout
-    except Exception as e:
-        return f"Error reading log: {e}"
+        metadata = os.fstat(fd)
+        if not is_owned_log(metadata):
+            raise PermissionError
+        os.lseek(fd, max(0, metadata.st_size - LOG_TAIL_BYTES), os.SEEK_SET)
+        data = os.read(fd, LOG_TAIL_BYTES)
+    finally:
+        os.close(fd)
+    lines = data.splitlines(keepends=True)
+    return b"".join(lines[-LOG_TAIL_LINES:]).decode("utf-8", errors="replace")
 
 
 DASHBOARD_HTML = r"""<!DOCTYPE html>
@@ -293,6 +321,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
 <script>
 const $ = s => document.querySelector(s);
+const taskStatuses = new Set(['pending', 'in_progress', 'completed', 'failed', 'cancelled']);
 let taskFilter = '';
 let currentLog = '';
 
@@ -326,7 +355,7 @@ async function refreshServices() {
         <span class="svc-pid">${s.pid || '-'}</span>
         <span class="svc-uptime">${s.uptime != null ? humanDuration(s.uptime) : '-'}</span>
         <span class="svc-restarts" style="color:${s.restart_count > 5 ? 'var(--red)' : s.restart_count > 0 ? 'var(--yellow)' : 'var(--text-dim)'}">
-          ↻${s.restart_count}
+          ↻${escapeHtml(s.restart_count)}
         </span>
       </div>`).join('');
   } catch(e) { console.error('services fetch failed', e); }
@@ -339,15 +368,16 @@ async function refreshTasks() {
     const tasks = data.tasks || [];
     const el = $('#task-body');
     $('#task-count').textContent = tasks.length;
+    if (data.error) { el.innerHTML = '<div class="empty">ATS unavailable</div>'; return; }
     if (!tasks.length) { el.innerHTML = '<div class="empty">No tasks</div>'; return; }
     el.innerHTML = tasks.map(t => `
       <div class="task-row">
-        <span class="task-id">#${t.id}</span>
+        <span class="task-id">#${escapeHtml(t.id)}</span>
         <div>
           <div class="task-title">${escapeHtml(t.title)}</div>
           <span class="task-channel">${escapeHtml(t.channel || '')}</span>
         </div>
-        <span class="badge ${t.status}">${t.status}</span>
+        <span class="badge ${taskStatuses.has(t.status) ? t.status : ''}">${escapeHtml(t.status)}</span>
       </div>`).join('');
   } catch(e) { console.error('tasks fetch failed', e); }
 }
@@ -357,19 +387,24 @@ async function refreshLogs() {
     const logs = await fetchJSON('/api/logs');
     const sel = $('#log-select');
     const prev = sel.value;
-    const opts = '<option value="">Select a log file...</option>' +
-      logs.map(l => `<option value="${escapeHtml(l.path)}">${escapeHtml(l.name)} (${(l.size/1024).toFixed(0)}K)</option>`).join('');
-    sel.innerHTML = opts;
+    sel.replaceChildren(new Option('Select a log file...', ''),
+      ...logs.map(l => new Option(`${l.name} (${(l.size/1024).toFixed(0)}K)`, l.path)));
     if (prev) sel.value = prev;
+    if (currentLog && !sel.value) {
+      currentLog = '';
+      $('#log-output').textContent = 'Log no longer available.';
+    }
   } catch(e) { console.error('log list failed', e); }
 }
 
 async function refreshLogContent() {
   if (!currentLog) return;
   try {
-    const data = await fetchJSON('/api/logs/tail?path=' + encodeURIComponent(currentLog));
+    const path = currentLog;
+    const data = await fetchJSON('/api/logs/tail?path=' + encodeURIComponent(path));
+    if (path !== currentLog) return;
     const el = $('#log-output');
-    el.textContent = data.content || 'Empty log.';
+    el.textContent = data.error || data.content || 'Empty log.';
     if ($('#log-auto').checked) el.scrollTop = el.scrollHeight;
   } catch(e) { console.error('log tail failed', e); }
 }
@@ -421,6 +456,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         body = json.dumps(data).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -434,6 +470,12 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        port = self.server.server_port
+        if self.headers.get("Host", "").lower() not in {
+            HOST, "localhost", f"{HOST}:{port}", f"localhost:{port}",
+        }:
+            self.send_json({"error": "local access only"}, 403)
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         params = urllib.parse.parse_qs(parsed.query)
@@ -445,9 +487,13 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(get_services())
 
         elif path == "/api/tasks":
-            limit = params.get("limit", ["50"])[0]
+            try:
+                limit = int(params.get("limit", ["50"])[0])
+            except ValueError:
+                self.send_json({"error": "invalid task limit"}, 400)
+                return
             status = params.get("status", [None])[0]
-            data = get_ats_tasks(limit=int(limit), status=status)
+            data = get_ats_tasks(limit=limit, status=status)
             self.send_json(data)
 
         elif path == "/api/logs":
@@ -458,14 +504,15 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             if not log_path:
                 self.send_json({"error": "missing path param"}, 400)
                 return
-            # Security: only allow files ending in .log under known dirs
-            real = os.path.realpath(log_path)
-            allowed = any(real.startswith(os.path.realpath(d)) for d in LOG_DIRS)
-            if not allowed or not real.endswith(".log"):
+            try:
+                content = tail_file(log_path)
+            except FileNotFoundError:
+                self.send_json({"error": "log not found"}, 404)
+                return
+            except OSError:
                 self.send_json({"error": "access denied"}, 403)
                 return
-            content = tail_file(real)
-            self.send_json({"path": real, "content": content})
+            self.send_json({"path": log_path, "content": content})
 
         else:
             self.send_response(404)
@@ -473,13 +520,17 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
 
 
 def main():
-    server = http.server.HTTPServer(("0.0.0.0", PORT), DashboardHandler)
-    print(f"Ada Dashboard running on http://0.0.0.0:{PORT}")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nShutting down.")
-        server.server_close()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("port", type=int, nargs="?", default=7070)
+    port = parser.parse_args().port
+    if not 1 <= port <= 65535:
+        parser.error("port must be between 1 and 65535")
+    with http.server.ThreadingHTTPServer((HOST, port), DashboardHandler) as server:
+        print(f"Ada Dashboard running on http://{HOST}:{port}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\nShutting down.")
 
 
 if __name__ == "__main__":
